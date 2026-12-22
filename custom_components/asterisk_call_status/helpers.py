@@ -7,8 +7,12 @@ from asterisk.ami import AMIClient
 from asterisk.ami import SimpleAction
 import re
 import pathlib
+import socket
+import threading
 
 import traceback
+
+from .const import DEVICE_TIMEOUT
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -39,6 +43,49 @@ def text_to_image(
         return f.getvalue()
 
 
+class ReliableAMIClient(AMIClient):
+    """AMIClient which notices a lost connection.
+
+    The timeout only applies to connecting and to waiting for a response. An
+    idle connection is fine, a dead one is detected by TCP keepalive.
+    """
+
+    def connect(self):
+        self._socket = socket.create_connection(
+            (self._address, self._port), timeout=self._timeout)
+        self._socket.settimeout(None)
+        self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for option, value in (
+                ('TCP_KEEPIDLE', 30), ('TCP_KEEPINTVL', 10), ('TCP_KEEPCNT', 3)):
+            if hasattr(socket, option):
+                self._socket.setsockopt(
+                    socket.IPPROTO_TCP, getattr(socket, option), value)
+        self.finished = threading.Event()
+        self._thread = threading.Thread(target=self.listen, daemon=True)
+        self._thread.start()
+
+    def listen(self):
+        # The library leaves `finished` unset if this thread fails, and then
+        # keeps on using the dead socket.
+        try:
+            super().listen()
+        except Exception as ex:
+            _LOGGER.debug("AMI listener failed: %r", ex)
+        finally:
+            self.finished.set()
+            self._socket.close()
+
+    def disconnect(self):
+        if self.finished is None:  # never connected
+            return
+        try:
+            # close() alone doesn't wake up a blocking recv()
+            self._socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        super().disconnect()
+
+
 class AsteriskCallStatusHelper():
 
     def __init__(self, address, port, username, password, dbname=None, callback=None):
@@ -48,16 +95,15 @@ class AsteriskCallStatusHelper():
         self.password = password
         self.dbname = dbname
         self.callback = callback
-        self.isconnected = False
         self.ami_client = None
+        self.tmp_events = []
+        self._lock = threading.Lock()
+        self._closed = False
         self.image = None
         self.result = {}
         self.cids = {}
 
     def get_results(self):
-        if not self.isconnected:
-            _LOGGER.info("Not connected, trying to connect right now")
-            self.connect()
         return self.result
 
     def save_results(self, result):
@@ -72,26 +118,55 @@ class AsteriskCallStatusHelper():
             _LOGGER.error(e)
         _LOGGER.info("Created a new image as a self.image")
 
+    @property
+    def isconnected(self):
+        """Return True while logged in and the listener thread is running."""
+        client = self.ami_client
+        return client is not None and not client.finished.is_set()
+
     def disconnect(self):
-        self.ami_client.logoff()
+        """Close the connection for good. Blocking, run it in the executor."""
+        with self._lock:
+            self._closed = True
+            client, self.ami_client = self.ami_client, None
+            if client is not None:
+                try:
+                    client.logoff()
+                except OSError as ex:
+                    _LOGGER.debug("Logoff failed: %s", ex)
+                client.disconnect()
 
     def connect(self):
-        try:
+        """Connect and log in. Blocking, run it in the executor.
+
+        Raises OSError if the connection or the login fails.
+        """
+        with self._lock:
+            if self._closed or self.isconnected:
+                return
+            self.ami_client = None
             self.tmp_events = []
-
-            if self.ami_client is None:
-                self.ami_client = AMIClient(
-                    address=self.address,
-                    port=self.port,
-                    timeout=None)
-                self.ami_client.add_event_listener(self.connection_listener)
-            self.ami_client.login(
-                username=self.username,
-                secret=self.password)
-
-            self.sendaction_status()
-        except Exception:
-            _LOGGER.error(traceback.format_exc())
+            # Always start with a new client, a broken one can't be reused
+            client = ReliableAMIClient(
+                address=self.address,
+                port=self.port,
+                timeout=DEVICE_TIMEOUT)
+            client.add_event_listener(self.connection_listener)
+            try:
+                response = client.login(
+                    username=self.username,
+                    secret=self.password).response
+                if response is None:
+                    raise ConnectionError("No response to the AMI login")
+                if response.is_error():
+                    raise ConnectionError(
+                        f"AMI login failed: {response.keys.get('Message')}")
+                self.ami_client = client
+                client.send_action(SimpleAction('Status'))
+            except Exception:
+                self.ami_client = None
+                client.disconnect()
+                raise
 
     def get_cid(self, cid):
         if self.dbname is not None:
@@ -114,15 +189,11 @@ class AsteriskCallStatusHelper():
         try:
             if event.name not in ['PeerStatus', 'RTCPSent', 'VarSet', 'Registry']:
                 _LOGGER.info(f"callback: {event.name}")
-            if event.name == 'FullyBooted':
-                # _LOGGER.info("---===Started===---")
-                self.isconnected = True
-            elif event.name == 'DBGetResponse':
+            if event.name == 'DBGetResponse':
                 # _LOGGER.info(event)
                 self.cids[event['Key']] = event['Val']
             elif event.name == 'Shutdown':
                 _LOGGER.info("This is shuting down!!!")
-                self.isconnected = False
             elif event.name == 'Status':
                 self.tmp_events.append(event)
             elif event.name == 'StatusComplete':
