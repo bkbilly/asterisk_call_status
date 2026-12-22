@@ -1,20 +1,16 @@
 """The Asterisk Call Status integration."""
 from __future__ import annotations
 
-import asyncio
 from datetime import timedelta
 import logging
-
-import async_timeout
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.const import CONF_PORT, CONF_USERNAME, CONF_PASSWORD
 from homeassistant.core import Event, HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import DEVICE_TIMEOUT, DOMAIN, UPDATE_SECONDS
+from .const import DOMAIN, RECONNECT_SECONDS, UPDATE_SECONDS
 from .models import AsteriskCallStatusData
 from .helpers import AsteriskCallStatusHelper
 
@@ -35,10 +31,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         port,
         username,
         password)
-    asterisk_helper.connect()
 
     async def _async_update():
-        """Update the device state."""
+        """Reconnect if needed, the state itself is pushed by Asterisk."""
+        if not asterisk_helper.isconnected:
+            try:
+                await hass.async_add_executor_job(asterisk_helper.connect)
+            except OSError as ex:
+                coordinator.update_interval = timedelta(seconds=RECONNECT_SECONDS)
+                raise UpdateFailed(
+                    f"Unable to communicate with the Asterisk AMI: {ex}"
+                ) from ex
+            coordinator.update_interval = timedelta(seconds=UPDATE_SECONDS)
         return asterisk_helper.isconnected
 
     coordinator = DataUpdateCoordinator(
@@ -49,14 +53,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         update_interval=timedelta(seconds=UPDATE_SECONDS),
     )
 
-    try:
-        async with async_timeout.timeout(DEVICE_TIMEOUT):
-            await coordinator.async_config_entry_first_refresh()
-    except asyncio.TimeoutError as ex:
-        raise ConfigEntryNotReady(
-            f"Unable to communicate with the Asterisk AMI {DOMAIN};"
-            f"Check that the username and password is correct."
-        ) from ex
+    # Raises ConfigEntryNotReady on failure, Home Assistant then retries later
+    await coordinator.async_config_entry_first_refresh()
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = AsteriskCallStatusData(
         entry.title, asterisk_helper, coordinator
@@ -67,7 +65,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     async def _async_stop(event: Event) -> None:
         """Close the connection."""
-        asterisk_helper.disconnect()
+        await hass.async_add_executor_job(asterisk_helper.disconnect)
 
     entry.async_on_unload(
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_stop)
@@ -78,13 +76,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Handle options update."""
     _LOGGER.debug("_async_update_listener")
-    data = hass.data[DOMAIN][entry.entry_id]
-    data.device.connect()
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     _LOGGER.debug("async_unload_entry")
-    data = hass.data[DOMAIN][entry.entry_id]
-    data.device.disconnect()
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
+    data = hass.data[DOMAIN].pop(entry.entry_id)
+    await hass.async_add_executor_job(data.device.disconnect)
     return True
